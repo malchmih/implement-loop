@@ -20,7 +20,7 @@ from .git import (
     assert_checkout,
     current_head,
     discover_checkout,
-    require_new_descendant,
+    require_unchanged_or_descendant,
 )
 from .github import GitHub, JsonObject, Repository
 from .harness import ProcessOutcome, run_opencode, select_opencode
@@ -146,7 +146,8 @@ def _build_prompt(
         "issue updates; the operator handles pushing and pull requests.\n\n"
         f"Completion report command: {shlex.quote(str(report_command))}\n\n"
         "When the ticket meets its acceptance criteria, required review is complete, "
-        "and required validation passes, make a new local commit and leave the checkout "
+        "and required validation passes, commit any new implementation changes locally. "
+        "Already-committed work needs no additional or empty commit. Leave the checkout "
         "clean. Then report:\n"
         f"{shlex.quote(str(report_command))} completed --acceptance-criteria passed "
         "--validation passed\n\n"
@@ -160,35 +161,16 @@ def _build_prompt(
     )
 
 
-def _assert_owned_ticket(
-    github: GitHub,
-    repository: Repository,
-    spec_number: int,
+def _assert_ticket_claim(
+    ticket: JsonObject,
     ticket_number: int,
-    repository_url: str,
     login: str,
-) -> tuple[JsonObject, JsonObject, list[JsonObject]]:
-    spec = github.get_spec(repository, spec_number)
-    if spec.get("repository_url") != repository_url:
-        raise LoopError(f"Spec #{spec_number} changed repository metadata during the run.")
-    ticket = github.get_ticket(repository, ticket_number, repository_url)
+) -> None:
     assignees = ticket["assignees"]
-    if (
-        ticket.get("state") != "open"
-        or ticket["issue_dependencies_summary"]["blocked_by"] != 0
-        or len(assignees) != 1
-        or assignees[0]["login"] != login
-    ):
+    if ticket.get("state") != "open" or len(assignees) != 1 or assignees[0]["login"] != login:
         raise LoopError(
-            f"Ticket #{ticket_number} is no longer open, unblocked, and exclusively "
-            f"assigned to {login}."
+            f"Ticket #{ticket_number} is no longer open and exclusively assigned to {login}."
         )
-    children = github.get_children(repository, spec_number, repository_url)
-    if not any(child["number"] == ticket_number and child["state"] == "open" for child in children):
-        raise LoopError(
-            f"Ticket #{ticket_number} is no longer an open direct child of spec #{spec_number}."
-        )
-    return spec, ticket, children
 
 
 def _select_ticket(
@@ -200,10 +182,19 @@ def _select_ticket(
     spec = github.get_spec(repository, spec_number)
     if spec.get("repository_url") != repository_url:
         raise LoopError(f"Spec #{spec_number} changed repository metadata during the run.")
+    if spec.get("state") not in ("open", "closed"):
+        raise LoopError(f"Spec #{spec_number} is missing a valid issue state.")
+    if spec["state"] == "closed":
+        return (
+            spec,
+            None,
+            {"open": 0, "blocked": 0, "assigned": 0, "missing_label": 0},
+        )
     children = github.get_children(repository, spec_number, repository_url)
     open_count = 0
     blocked_count = 0
     assigned_count = 0
+    missing_label_count = 0
 
     for child in children:
         if child["state"] != "open":
@@ -213,11 +204,15 @@ def _select_ticket(
         if ticket["state"] != "open":
             continue
         open_count += 1
-        if ticket["issue_dependencies_summary"]["blocked_by"] > 0:
+        blocked_by, labels = github.ticket_selection_metadata(ticket, ticket_number)
+        if blocked_by > 0:
             blocked_count += 1
             continue
         if ticket["assignees"]:
             assigned_count += 1
+            continue
+        if "ready-for-agent" not in labels:
+            missing_label_count += 1
             continue
         return (
             spec,
@@ -226,6 +221,7 @@ def _select_ticket(
                 "open": open_count,
                 "blocked": blocked_count,
                 "assigned": assigned_count,
+                "missing_label": missing_label_count,
             },
         )
 
@@ -236,6 +232,7 @@ def _select_ticket(
             "open": open_count,
             "blocked": blocked_count,
             "assigned": assigned_count,
+            "missing_label": missing_label_count,
         },
     )
 
@@ -422,19 +419,23 @@ def _closure_comment(
     branch: str,
     commit: str,
     before_commit: str,
-    spec_number: int,
     ticket_number: int,
+    login: str,
 ) -> str:
+    commit_status = (
+        f"The Attempt created no new commit; HEAD remained at {commit}."
+        if before_commit == commit
+        else f"HEAD advanced to descendant commit {commit} from {before_commit}."
+    )
     return (
         f"Implemented locally by implement-loop on branch {branch} at commit {commit}. "
         "The agent attested that acceptance criteria and required validation passed. "
         "The wrapper verified successful OpenCode exit, "
         "persisted raw output and a compact Attempt outcome, a valid Agent report, "
-        "an unchanged branch, a clean checkout, "
-        "a new descendant commit was produced and verified from pre-attempt commit "
-        f"{before_commit}, an open parent spec, and the ticket's open/unblocked/direct-child "
-        f"status with exclusive assignment for ticket #{ticket_number} under spec #{spec_number}. "
-        "The wrapper did not push or open a PR."
+        "the original branch, a clean checkout, and that HEAD was unchanged or a descendant "
+        f"of the starting commit {before_commit}. {commit_status} "
+        f"Before closure, ticket #{ticket_number} was confirmed open and exclusively assigned "
+        f"to {login}. The wrapper did not push or open a PR."
     )
 
 
@@ -526,9 +527,11 @@ def run(options: Options, diagnostics: DiagnosticContext) -> None:
             )
             if ticket is None:
                 print(
-                    "No eligible children: "
+                    "No eligible children with the required 'ready-for-agent' label: "
                     f"{counts['open']} open candidates; {counts['blocked']} blocked; "
-                    f"{counts['assigned']} otherwise assigned. Completed {completed} ticket(s)."
+                    f"{counts['assigned']} otherwise assigned; "
+                    f"{counts['missing_label']} missing the required label. "
+                    f"Completed {completed} ticket(s)."
                 )
                 return
             if attempts >= options.max_iterations:
@@ -556,6 +559,7 @@ def run(options: Options, diagnostics: DiagnosticContext) -> None:
             attempt_outcome_path = attempt_dir / "outcome.json"
             attempt_outcome: dict[str, Any] | None = None
             checks_started = False
+            comment_started = False
             close_started = False
             try:
                 spec_comments = github.get_comments(repository, options.spec_number)
@@ -602,14 +606,6 @@ def run(options: Options, diagnostics: DiagnosticContext) -> None:
 
                 assert_checkout(checkout)
                 github.assign(repository, ticket_number, login)
-                _assert_owned_ticket(
-                    github,
-                    repository,
-                    options.spec_number,
-                    ticket_number,
-                    repository_url,
-                    login,
-                )
                 assert_checkout(checkout)
                 before_head = current_head(checkout)
 
@@ -624,7 +620,7 @@ def run(options: Options, diagnostics: DiagnosticContext) -> None:
                     "status": "running",
                     "process": {"status": "not_finished"},
                     "report": {"status": "not_evaluated"},
-                    "checks": {},
+                    "checks": {"claim_confirmed": True},
                     "commit": None,
                     "closure": {"status": "not_attempted"},
                 }
@@ -679,50 +675,46 @@ def run(options: Options, diagnostics: DiagnosticContext) -> None:
                 checks_started = True
                 assert_checkout(checkout)
                 after_head = current_head(checkout)
-                require_new_descendant(checkout, before_head, after_head)
-                _assert_owned_ticket(
-                    github,
+                require_unchanged_or_descendant(checkout, before_head, after_head)
+                final_ticket = github.get_ticket(
                     repository,
-                    options.spec_number,
                     ticket_number,
                     repository_url,
-                    login,
+                    validate_body=False,
                 )
+                _assert_ticket_claim(final_ticket, ticket_number, login)
                 closure_comment = _closure_comment(
                     checkout.branch,
                     after_head,
                     before_head,
-                    options.spec_number,
                     ticket_number,
+                    login,
                 )
-                attempt_outcome["checks"] = {
-                    "records_persisted": True,
-                    "report_evidence_valid": True,
-                    "branch_unchanged": True,
-                    "checkout_clean": True,
-                    "new_descendant_commit": True,
-                    "parent_open": True,
-                    "ticket_open_unblocked_direct_child_exclusively_assigned": True,
-                }
+                attempt_outcome["checks"].update(
+                    {
+                        "records_persisted": True,
+                        "report_evidence_valid": True,
+                        "branch_unchanged": True,
+                        "checkout_clean": True,
+                        "head_unchanged_or_descendant": True,
+                        "ticket_open_exclusively_assigned": True,
+                    }
+                )
                 attempt_outcome["commit"] = {"before": before_head, "after": after_head}
                 attempt_outcome["closure"] = {
                     "status": "pending",
+                    "comment_status": "pending",
                     "comment": closure_comment,
                 }
                 records.write_json(attempt_outcome_path, attempt_outcome)
 
+                comment_started = True
+                github.post_comment(repository, ticket_number, closure_comment)
+                attempt_outcome["closure"]["comment_status"] = "confirmed"
+                records.write_json(attempt_outcome_path, attempt_outcome)
+
                 close_started = True
-                github.close(repository, ticket_number, closure_comment)
-                try:
-                    closed_ticket = github.get_ticket(repository, ticket_number, repository_url)
-                except (LoopError, OSError) as error:
-                    raise LoopError(
-                        f"{error}\n"
-                        f"Ticket #{ticket_number} may already be closed. "
-                        f"Inspect ticket #{ticket_number}'s live GitHub state before rerunning."
-                    ) from error
-                if closed_ticket.get("state") != "closed":
-                    raise LoopError(f"GitHub did not confirm ticket #{ticket_number} was closed.")
+                github.close(repository, ticket_number)
                 attempt_outcome["status"] = "completed"
                 attempt_outcome["checks"]["ticket_closed"] = True
                 attempt_outcome["closure"]["status"] = "confirmed"
@@ -737,13 +729,18 @@ def run(options: Options, diagnostics: DiagnosticContext) -> None:
                             "exit_code": None,
                         }
                     attempt_outcome["status"] = "interrupted"
-                    if checks_started and not attempt_outcome["checks"]:
-                        attempt_outcome["checks"] = {"status": "interrupted"}
+                    if checks_started:
+                        attempt_outcome["checks"].update(status="interrupted")
                     else:
                         attempt_outcome["diagnostic"] = (
                             "The harness or wrapper was interrupted before the Attempt completed."
                         )
                     if attempt_outcome["closure"]["status"] == "pending":
+                        if (
+                            comment_started
+                            and attempt_outcome["closure"].get("comment_status") == "pending"
+                        ):
+                            attempt_outcome["closure"]["comment_status"] = "uncertain"
                         attempt_outcome["closure"]["status"] = (
                             "uncertain" if close_started else "not_attempted"
                         )
@@ -752,14 +749,19 @@ def run(options: Options, diagnostics: DiagnosticContext) -> None:
             except (LoopError, OSError) as error:
                 if attempt_outcome is not None and attempt_outcome["status"] == "running":
                     attempt_outcome["status"] = "failed"
-                    if checks_started and not attempt_outcome["checks"]:
-                        attempt_outcome["checks"] = {
-                            "status": "failed",
-                            "diagnostic": str(error),
-                        }
+                    if checks_started:
+                        attempt_outcome["checks"].update(
+                            status="failed",
+                            diagnostic=str(error),
+                        )
                     else:
                         attempt_outcome["diagnostic"] = str(error)
                     if attempt_outcome["closure"]["status"] == "pending":
+                        if (
+                            comment_started
+                            and attempt_outcome["closure"].get("comment_status") == "pending"
+                        ):
+                            attempt_outcome["closure"]["comment_status"] = "uncertain"
                         attempt_outcome["closure"]["status"] = (
                             "uncertain" if close_started else "not_attempted"
                         )

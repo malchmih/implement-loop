@@ -120,6 +120,7 @@ if tool_name == "opencode":
         "opencode_config": os.environ.get("OPENCODE_TEST_CONFIG"),
     }
     state.setdefault(f"{tool_name}_calls", []).append(call)
+    state.setdefault("timeline", []).append(["opencode", ticket_number])
     save_state()
 
     if state.get("model_rejected_for") == tool_name:
@@ -290,6 +291,13 @@ if tool_name == "opencode":
     elif action == "add_blocker":
         ticket_for(ticket_number)["issue_dependencies_summary"]["blocked_by"] = 1
         save_state()
+    elif action == "remove_ready_label":
+        ticket_for(ticket_number)["labels"] = [
+            label
+            for label in ticket_for(ticket_number)["labels"]
+            if label["name"] != "ready-for-agent"
+        ]
+        save_state()
     elif action == "remove_child":
         state["children"] = [
             child for child in state["children"] if child.get("number") != ticket_number
@@ -406,87 +414,119 @@ if args[:2] == ["repo", "view"]:
         "nameWithOwner": repository_name,
         "url": f"https://github.com/{repository_name}",
     }
-elif args[:2] == ["issue", "edit"]:
-    number = int(args[2])
-    ticket = ticket_for(number)
-    login = args[args.index("--add-assignee") + 1]
-    if state.get("claim_failure") == "before_write":
-        sys.exit(
-            configured_failure_detail(
-                "claim_failure_detail", "simulated GitHub claim failure before writing"
-            )
-        )
-    ticket["assignees"].append({"login": login})
-    if state.get("claim_conflict"):
-        ticket["assignees"].append({"login": "other"})
-    if state.get("claim_blocker"):
-        ticket["issue_dependencies_summary"]["blocked_by"] = 1
-    if state.get("claim_close"):
-        ticket["state"] = "closed"
-    if state.get("claim_close_parent"):
-        state["spec"]["state"] = "closed"
-    if state.get("claim_remove_child"):
-        state["children"] = [child for child in state["children"] if child["number"] != number]
-    state.setdefault("events", []).append(["assign", number, login])
-    if state.get("remove_opencode_before_invocation"):
-        (Path(os.environ["PATH"].split(os.pathsep)[0]) / "opencode").unlink()
-    if state.get("precreate_agent_log_before_invocation"):
-        state_home = Path(os.environ.get("XDG_STATE_HOME", home / ".local/state"))
-        records_dir = Path(state.get("records_dir", state_home / "implement-loop"))
-        attempt_dir = next(records_dir.glob("run-*/attempt-1-ticket-2"))
-        (attempt_dir / "agent.log").write_text("preexisting log record\n")
+elif args[:1] == ["api"]:
+    if "--hostname" not in args:
+        sys.exit("GitHub API call omitted the resolved hostname")
+    method = args[args.index("--method") + 1] if "--method" in args else "GET"
+    state.setdefault("api_hosts", []).append(args[args.index("--hostname") + 1])
+    endpoint = args[-1]
+    state.setdefault("api_calls", []).append({"method": method, "endpoint": endpoint})
+    state.setdefault("timeline", []).append(["github", method, endpoint])
     save_state()
-    if state.get("claim_failure") == "after_write":
-        sys.exit(
-            configured_failure_detail(
-                "claim_failure_detail", "simulated GitHub claim failure after writing"
+
+    def field_value(name):
+        prefix = name + "="
+        return next(arg[len(prefix):] for arg in args if arg.startswith(prefix))
+
+    if method == "POST" and endpoint.endswith("/assignees"):
+        number = int(endpoint.rsplit("/", 2)[1])
+        ticket = ticket_for(number)
+        login = field_value("assignees[]")
+        if state.get("claim_failure") == "before_write":
+            sys.exit(
+                configured_failure_detail(
+                    "claim_failure_detail", "simulated GitHub claim failure before writing"
+                )
             )
-        )
-    sys.exit(0)
-elif args[:2] == ["issue", "close"]:
-    number = int(args[2])
-    comment = args[args.index("--comment") + 1]
-    if state.get("close_comment_failure_after_write"):
+        ticket["assignees"].append({"login": login})
+        if state.get("claim_conflict"):
+            ticket["assignees"].append({"login": "other"})
+        if state.get("claim_blocker"):
+            ticket["issue_dependencies_summary"]["blocked_by"] = 1
+        if state.get("claim_close"):
+            ticket["state"] = "closed"
+        if state.get("claim_close_parent"):
+            state["spec"]["state"] = "closed"
+        if state.get("claim_remove_child"):
+            state["children"] = [child for child in state["children"] if child["number"] != number]
+        state.setdefault("events", []).append(["assign", number, login])
+        if state.get("remove_opencode_before_invocation"):
+            (Path(os.environ["PATH"].split(os.pathsep)[0]) / "opencode").unlink()
+        if state.get("precreate_agent_log_before_invocation"):
+            state_home = Path(os.environ.get("XDG_STATE_HOME", home / ".local/state"))
+            records_dir = Path(state.get("records_dir", state_home / "implement-loop"))
+            attempt_dir = next(records_dir.glob("run-*/attempt-1-ticket-2"))
+            (attempt_dir / "agent.log").write_text("preexisting log record\n")
+        save_state()
+        if state.get("claim_failure") == "after_write":
+            sys.exit(
+                configured_failure_detail(
+                    "claim_failure_detail", "simulated GitHub claim failure after writing"
+                )
+            )
+        result = json.loads(json.dumps(ticket))
+        if state.get("claim_response") == "missing_assignees":
+            result.pop("assignees")
+        elif state.get("claim_response") == "wrong_assignee":
+            result["assignees"] = [{"login": "someone-else"}]
+    elif method == "POST" and endpoint.endswith("/comments"):
+        number = int(endpoint.rsplit("/", 2)[1])
+        comment = field_value("body")
+        if state.get("close_comment_failure"):
+            sys.exit(
+                configured_failure_detail(
+                    "close_failure_detail", "simulated GitHub comment failure"
+                )
+            )
         state.setdefault("comments", {}).setdefault(str(number), []).append(
             {"user": {"login": "tester"}, "body": comment}
         )
         state.setdefault("events", []).append(["comment", number, comment])
         save_state()
-        sys.exit(
-            configured_failure_detail(
-                "close_failure_detail",
-                "simulated GitHub failure after posting the closure comment",
+        if state.get("close_comment_failure_after_write"):
+            sys.exit(
+                configured_failure_detail(
+                    "close_failure_detail",
+                    "simulated GitHub failure after posting the closure comment",
+                )
             )
-        )
-    if state.get("close_failure"):
-        sys.exit(
-            configured_failure_detail(
-                "close_failure_detail", "simulated GitHub closure failure"
+        result = {"body": comment}
+    elif method == "PATCH" and re.search(r"/issues/\d+$", endpoint):
+        number = int(endpoint.rsplit("/", 1)[1])
+        if state.get("close_failure"):
+            sys.exit(
+                configured_failure_detail(
+                    "close_failure_detail", "simulated GitHub closure failure"
+                )
             )
-        )
-    ticket_for(number)["state"] = "closed"
-    state.setdefault("events", []).append(["close", number, comment])
-    if state.get("fail_queue_refresh_after_close"):
-        state["api_failure_endpoint"] = "repos/test/repo/issues/1/sub_issues?per_page=100"
-    if state.get("fail_confirmation_after_close"):
-        state["fail_next_issue_read_for"] = number
-    save_state()
-    if state.get("close_failure_after_write"):
-        sys.exit(
-            configured_failure_detail(
-                "close_failure_detail",
-                "simulated GitHub closure failure after closing the issue",
+        ticket = ticket_for(number)
+        ticket["state"] = field_value("state")
+        last_comment = state["comments"][str(number)][-1]["body"]
+        state.setdefault("events", []).append(["close", number, last_comment])
+        label_target = state.get("remove_ready_label_on_close")
+        if label_target is not None:
+            target = ticket_for(label_target)
+            target["labels"] = [
+                label for label in target["labels"] if label["name"] != "ready-for-agent"
+            ]
+        if state.get("fail_queue_refresh_after_close"):
+            state["api_failure_endpoint"] = "repos/test/repo/issues/1/sub_issues?per_page=100"
+        save_state()
+        if state.get("close_failure_after_write"):
+            sys.exit(
+                configured_failure_detail(
+                    "close_failure_detail",
+                    "simulated GitHub closure failure after closing the issue",
+                )
             )
-        )
-    sys.exit(0)
-elif args[:1] == ["api"]:
-    if "--hostname" not in args:
-        sys.exit("GitHub API call omitted the resolved hostname")
-    state.setdefault("api_hosts", []).append(args[args.index("--hostname") + 1])
-    endpoint = args[-1]
-    if state.get("api_failure_endpoint") == endpoint:
+        result = json.loads(json.dumps(ticket))
+        if state.get("close_response_unconfirmed"):
+            result["state"] = "open"
+    elif method != "GET":
+        sys.exit("Unexpected GitHub API write: " + method + " " + endpoint)
+    elif state.get("api_failure_endpoint") == endpoint:
         sys.exit("simulated required GitHub API read failure")
-    if endpoint == "user":
+    elif endpoint == "user":
         result = {"login": state["login"]}
     elif endpoint.endswith("/comments?per_page=100"):
         number = endpoint.split("/issues/")[1].split("/")[0]
@@ -609,7 +649,7 @@ class _LoopFixtureSupport:
             "assignees": [],
             "issue_dependencies_summary": {"blocked_by": 0},
             "body": "Ticket fixture: implement the requested behavior.",
-            "labels": [{"name": "ignored-label"}],
+            "labels": [{"name": "ready-for-agent"}],
         }
         spec = {
             "number": 1,
@@ -653,7 +693,9 @@ class _LoopFixtureSupport:
             "assignees": [{"login": login} for login in (assignees or [])],
             "issue_dependencies_summary": {"blocked_by": blocked},
             "body": f"Ticket #{number} fixture.",
-            "labels": [{"name": label} for label in (labels or [])],
+            "labels": [
+                {"name": label} for label in (["ready-for-agent"] if labels is None else labels)
+            ],
         }
         self.state["children"].append({"number": number})
 

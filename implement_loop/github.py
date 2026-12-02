@@ -70,12 +70,21 @@ class GitHub:
         *,
         env: Mapping[str, str] | None = None,
         operation: str,
+        failure_guidance: str | None = None,
     ) -> Any:
-        result = self._run(args, env=env, operation=operation)
+        result = self._run(
+            args,
+            env=env,
+            operation=operation,
+            failure_guidance=failure_guidance,
+        )
         try:
             return json.loads(result.stdout)
         except json.JSONDecodeError as error:
-            raise LoopError(f"GitHub CLI returned malformed JSON during {operation}.") from error
+            guidance = f" {failure_guidance}" if failure_guidance else ""
+            raise LoopError(
+                f"GitHub CLI returned malformed JSON during {operation}.{guidance}"
+            ) from error
 
     def resolve_repository(self) -> Repository:
         """Infer the repo without GH_REPO, then reject a conflicting override."""
@@ -166,6 +175,8 @@ class GitHub:
         repository: Repository,
         number: int,
         description: str,
+        *,
+        validate_body: bool = True,
     ) -> JsonObject:
         value = self.api_json(repository, f"{repository.api_prefix}/issues/{number}")
         if not isinstance(value, dict):
@@ -175,14 +186,12 @@ class GitHub:
                 f"GitHub returned malformed metadata for {description.lower()} #{number}."
             )
         self._validate_issue_identity(value, repository, f"{description.lower()} #{number}")
-        self._validate_body(value, f"{description.lower()} #{number}")
+        if validate_body:
+            self._validate_body(value, f"{description.lower()} #{number}")
         return value
 
     def get_spec(self, repository: Repository, number: int) -> JsonObject:
-        value = self._get_issue(repository, number, "Spec")
-        if value.get("state") != "open":
-            raise LoopError("The spec must be an open GitHub issue, not a pull request.")
-        return value
+        return self._get_issue(repository, number, "Spec")
 
     def get_children(
         self,
@@ -223,8 +232,15 @@ class GitHub:
         repository: Repository,
         number: int,
         repository_url: str,
+        *,
+        validate_body: bool = True,
     ) -> JsonObject:
-        value = self._get_issue(repository, number, "Ticket")
+        value = self._get_issue(
+            repository,
+            number,
+            "Ticket",
+            validate_body=validate_body,
+        )
         if value.get("repository_url") != repository_url:
             raise LoopError(f"Ticket #{number} belongs to a different repository.")
         if value.get("state") not in ("open", "closed"):
@@ -241,13 +257,33 @@ class GitHub:
             ):
                 raise LoopError(f"Ticket #{number} has malformed assignment data.")
 
-        summary = value.get("issue_dependencies_summary")
+        return value
+
+    @staticmethod
+    def ticket_selection_metadata(
+        ticket: JsonObject,
+        number: int,
+    ) -> tuple[int, set[str]]:
+        summary = ticket.get("issue_dependencies_summary")
         blocked_by = summary.get("blocked_by") if isinstance(summary, dict) else None
         if type(blocked_by) is not int or blocked_by < 0:
             raise LoopError(
                 f"Ticket #{number} is missing readable native dependency data; refusing to guess."
             )
-        return value
+
+        labels = ticket.get("labels")
+        if not isinstance(labels, list):
+            raise LoopError(f"Ticket #{number} is missing readable label data; refusing to guess.")
+        label_names: set[str] = set()
+        for label in labels:
+            if (
+                not isinstance(label, dict)
+                or not isinstance(label.get("name"), str)
+                or not label["name"]
+            ):
+                raise LoopError(f"Ticket #{number} has malformed label data.")
+            label_names.add(label["name"])
+        return blocked_by, label_names
 
     def get_comments(self, repository: Repository, issue_number: int) -> list[JsonObject]:
         value = self.api_json(
@@ -285,41 +321,113 @@ class GitHub:
                 comments.append({"author": login, "body": body})
         return comments
 
-    def assign(self, repository: Repository, issue_number: int, login: str) -> None:
-        self._run(
-            [
-                "issue",
-                "edit",
-                str(issue_number),
-                "--repo",
-                repository.repo_ref,
-                "--add-assignee",
-                login,
-            ],
-            operation=f"assigning ticket #{issue_number}",
-            failure_guidance=(
-                f"Assignment of ticket #{issue_number} may have taken effect. "
-                f"Inspect ticket #{issue_number}'s live GitHub state before rerunning."
-            ),
+    def _write_json(
+        self,
+        repository: Repository,
+        method: str,
+        endpoint: str,
+        fields: list[tuple[str, str]],
+        *,
+        operation: str,
+        failure_guidance: str,
+    ) -> Any:
+        args = ["api", "--hostname", repository.host, "--method", method]
+        for name, value in fields:
+            args.extend(["--field", f"{name}={value}"])
+        args.append(endpoint)
+        return self._json(
+            args,
+            operation=operation,
+            failure_guidance=failure_guidance,
         )
 
-    def close(self, repository: Repository, issue_number: int, comment: str) -> None:
-        self._run(
-            [
-                "issue",
-                "close",
-                str(issue_number),
-                "--repo",
-                repository.repo_ref,
-                "--comment",
-                comment,
-            ],
-            operation=f"closing ticket #{issue_number}",
-            failure_guidance=(
-                f"The closure comment or closure of ticket #{issue_number} may have taken effect. "
-                f"Inspect ticket #{issue_number}'s live GitHub state before rerunning."
-            ),
+    def assign(self, repository: Repository, issue_number: int, login: str) -> None:
+        guidance = (
+            f"Assignment of ticket #{issue_number} may have taken effect. "
+            f"Inspect ticket #{issue_number}'s live GitHub state before rerunning."
         )
+        response = self._write_json(
+            repository,
+            "POST",
+            f"{repository.api_prefix}/issues/{issue_number}/assignees",
+            [("assignees[]", login)],
+            operation=f"assigning ticket #{issue_number}",
+            failure_guidance=guidance,
+        )
+        if (
+            not isinstance(response, dict)
+            or type(response.get("number")) is not int
+            or response["number"] != issue_number
+        ):
+            raise LoopError(
+                f"GitHub did not confirm the assignment response for ticket #{issue_number}. "
+                f"{guidance}"
+            )
+        try:
+            self._validate_issue_identity(response, repository, f"ticket #{issue_number}")
+        except LoopError as error:
+            raise LoopError(
+                f"GitHub did not confirm the assignment response for ticket #{issue_number}: "
+                f"{error} {guidance}"
+            ) from error
+        assignees = response.get("assignees")
+        if (
+            not isinstance(assignees, list)
+            or len(assignees) != 1
+            or not isinstance(assignees[0], dict)
+            or assignees[0].get("login") != login
+        ):
+            raise LoopError(
+                f"GitHub did not confirm ticket #{issue_number} is exclusively assigned to "
+                f"{login}. {guidance}"
+            )
+
+    def post_comment(self, repository: Repository, issue_number: int, comment: str) -> None:
+        guidance = (
+            f"The completion comment for ticket #{issue_number} may have taken effect. "
+            f"Inspect ticket #{issue_number}'s live GitHub state before rerunning."
+        )
+        response = self._write_json(
+            repository,
+            "POST",
+            f"{repository.api_prefix}/issues/{issue_number}/comments",
+            [("body", comment)],
+            operation=f"commenting on ticket #{issue_number}",
+            failure_guidance=guidance,
+        )
+        if not isinstance(response, dict) or response.get("body") != comment:
+            raise LoopError(
+                f"GitHub did not confirm the completion comment for ticket #{issue_number}. "
+                f"{guidance}"
+            )
+
+    def close(self, repository: Repository, issue_number: int) -> None:
+        guidance = (
+            f"The completion comment was posted, but closure of ticket #{issue_number} may "
+            "have taken effect. Inspect the live GitHub state before rerunning."
+        )
+        response = self._write_json(
+            repository,
+            "PATCH",
+            f"{repository.api_prefix}/issues/{issue_number}",
+            [("state", "closed")],
+            operation=f"closing ticket #{issue_number}",
+            failure_guidance=guidance,
+        )
+        if (
+            not isinstance(response, dict)
+            or type(response.get("number")) is not int
+            or response["number"] != issue_number
+        ):
+            raise LoopError(f"GitHub did not confirm ticket #{issue_number} was closed. {guidance}")
+        try:
+            self._validate_issue_identity(response, repository, f"ticket #{issue_number}")
+        except LoopError as error:
+            raise LoopError(
+                f"GitHub did not confirm ticket #{issue_number} was closed: {error} {guidance}"
+            ) from error
+        if response.get("state") != "closed":
+            raise LoopError(f"GitHub did not confirm ticket #{issue_number} was closed. {guidance}")
 
     @staticmethod
     def _validate_issue_identity(

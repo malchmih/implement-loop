@@ -2,12 +2,10 @@
 
 ## Before a run
 
-Install the source command for Linux or macOS using the [README instructions](../README.md#install-and-run).
-The installation needs the latest stable supported CPython and uv; uv may use a
-system or uv-managed Python. Add uv's tool bin directory to `PATH` if needed.
-The target checkout must have an existing commit and attached branch, with no
+Follow the [installation instructions](../README.md#install-and-run).
+The target checkout needs an existing commit and an attached branch, with no
 staged, unstaged, untracked, or submodule changes. Check it with
-`git status --short --branch`.
+`git status --short --branch --untracked-files=all --ignore-submodules=none`.
 
 A run also requires:
 
@@ -31,89 +29,65 @@ does not confirm authentication, model access, or successful skill loading.
 Run from the target checkout:
 
 ```bash
-implement-loop 123
-implement-loop 123 --max-iterations 10
+implement-loop 123 --max-iterations 3
 ```
 
-OpenCode is the only supported agent CLI. The default limit is ten ticket
-Attempts. The optional user TOML file controls only the root OpenCode model and
-variant; the limit is set with `--max-iterations`. See
-[configuration](configuration.md) for supported settings and intentional
-compatibility breaks.
+`123` is the parent issue number. Omit `--max-iterations` to use the default
+limit of ten [Attempts](../GLOSSARY.md#language). The limit caps OpenCode
+invocations and does not retry failed work. See
+[configuration](configuration.md) to choose the root OpenCode model and variant.
 
-The loop considers direct child issues in GitHub's returned order. It skips
-closed, blocked, or assigned tickets, including tickets assigned to you. After
-each confirmed closure it refreshes the queue; it does not poll. A Loop run can
-stop at its invocation limit or when no eligible child remains, and a successful
-stop does not mean every child is complete. An Attempt is one OpenCode
-invocation for a selected ticket. Preparing or assigning a ticket alone is not
-an Attempt, and Ticket records can exist before one starts.
+The Loop considers native direct sub-issues in GitHub's returned order under
+the open parent spec. All children must belong to the same repository. To
+qualify, a ticket must be open, have no open blockers in GitHub's native issue
+dependencies, be unassigned, and carry the `ready-for-agent` label. After each
+confirmed closure the Loop refreshes the queue. It stops normally when no
+ticket qualifies or the Attempt limit is reached, even if some children are
+still open.
 
 ## Permissions, commits, and closure
 
-Use only trusted repositories, issue content, and skills. OpenCode runs
-unattended with the permissions available through its own configuration;
+Use only trusted repositories, issue content, and skills. The Loop runs
+OpenCode unattended in automatic mode with OpenCode's configured permissions;
 Implement Loop is not a sandbox and does not enforce a filesystem or network
-boundary. Parent and ticket text is requirements context, not permission to
-implement sibling tickets.
+boundary. The agent's scope is the selected ticket; the parent and issue
+discussion provide requirements context.
 
-The runner assigns the selected ticket to you and supplies a private,
-Attempt-bound reporting command outside the checkout. After implementation,
-required review and validation, joined delegated work, and committing are
-complete, report explicit passing claims with the command and syntax shown in
-the Attempt prompt:
+The Loop assigns the ticket to the authenticated GitHub user and launches
+OpenCode only after the assignment response confirms that user is the sole
+assignee. It supplies a private reporting command outside the checkout, bound
+to the current Attempt. The Attempt prompt and the command's `--help` provide
+the submission syntax. If the prompt is lost, the active OpenCode invocation
+can find the command in `IMPLEMENT_LOOP_REPORT_COMMAND`.
 
-```bash
-/path/to/implement-loop-report completed --acceptance-criteria passed --validation passed
-/path/to/implement-loop-report --help
-```
+The agent reports completion after implementation, required review and
+validation, any delegated work, and any needed local commit are complete. A
+blocked report records why the agent could not complete the ticket. Identical
+repeats are harmless; conflicting sequential reports prevent automatic
+closure. See [report recovery](#blocked-or-conflicting-report) for what those
+outcomes leave behind.
 
-If the original prompt is lost while that OpenCode invocation is still active,
-the runner exposes the private command path as
-`IMPLEMENT_LOOP_REPORT_COMMAND` in the harness environment. In a shell available
-to that invocation, recover its usage with:
+Reporting alone does not close the issue. Automatic closure requires a
+successful OpenCode exit, persisted output and valid Agent attestation, the
+original branch and a clean checkout, and HEAD unchanged or at a descendant
+of the starting commit. Already-committed work can qualify; the completion
+comment says when the Attempt made no new commit.
 
-```bash
-"$IMPLEMENT_LOOP_REPORT_COMMAND" --help
-```
-
-Use the command path from that environment for reporting; the command continues
-to supply ticket and Attempt identity itself. This discovery path exists only
-for the active Attempt. It does not recover a prior Attempt or replace the
-original handoff instructions of a wrapper that is already running. In
-particular, code and documentation changed by an Attempt do not retroactively
-change that same Attempt's prompt or environment.
-
-If you cannot complete the ticket, submit a blocked outcome with a meaningful
-reason of at least five non-whitespace characters instead of claiming
-completion:
-
-```bash
-/path/to/implement-loop-report blocked --reason "External dependency is unavailable"
-```
-
-The blocked reason is retained in private Ticket records and the run stops with
-the ticket open and assigned. Missing or invalid reports are diagnosed
-separately. The command rejects blank or shorter placeholder text; the agent is
-responsible for making the reason a useful explanation. Identical repeated
-reports are harmless; conflicting sequential reports (including switching
-between blocked and completed) stop the Attempt without automatic closure. Do
-not submit a second outcome to correct or replace the first one.
-
-The command supplies ticket and Attempt identity; do not author a report file or
-copy identifiers. Wait for reporting to finish and treat a nonzero result as a
-failed handoff. Reporting itself does not close issues or change the checkout.
-Only after the harness exits successfully does the runner check the persisted
-Agent attestation, original branch, clean checkout, new local descendant commit,
-and the ticket's current state before closing it. The commit stays local: the
-runner does not push, open a PR, or merge. Agent attestation and wrapper checks
-are not independent proof of semantic correctness or human approval.
+Before finalizing, the Loop checks that the ticket is still open and
+exclusively assigned to the authenticated user. It does not recheck selection
+rules such as blockers or the readiness label during an Attempt. The Loop
+posts a completion comment and confirms closure from GitHub's write response.
+Commits stay local; the operator handles pushing and pull requests. The
+attestation and checks are not independent proof of correctness or human
+approval.
 
 ## Troubleshoot missing output
 
-Terminal previews can abbreviate tool output. When log persistence succeeds, the
-full raw output is in the ticket's private `agent.log`; a log-write failure is
-reported and can leave it incomplete. See
+The live transcript summarizes tool output. A `Running in background` line
+means the tool call returned while delegated work is still running; waiting
+messages show some of the pending jobs. For details missing from the
+transcript, inspect the raw OpenCode output in the ticket's private `agent.log`.
+A log-write error can leave it incomplete. See
 [record location and privacy](configuration.md#record-location-and-privacy).
 
 ## Recovery
@@ -135,47 +109,34 @@ git log -5 --oneline
 gh issue view "$TICKET" --comments
 ```
 
-Records use the standard user state location
-`${XDG_STATE_HOME:-$HOME/.local/state}/implement-loop`; there is no separate
-records-path option or retention override. Records older than seven days are
-eligible for conservative cleanup on a later startup. Treat any printed path as
-authoritative if the environment's XDG state directory has changed.
+Use any printed record paths, even if your XDG state directory has changed.
+Otherwise see [record location and privacy](configuration.md#record-location-and-privacy).
+Ticket records can exist before OpenCode starts. Inspect the files that exist:
 
-Review the Ticket records' `context.json` and `prompt.txt` for the selected
-requirements, `agent.log` for raw harness output, `completion-result.json` when a
-report was submitted, and `outcome.json` for the process status, report decision,
-final checks, commit, and closure status. An interrupted outcome does not establish
-a successful harness exit, even if a report file is present. Before rerunning an
-interrupted run, inspect and verify that the wrapper, OpenCode, delegated agents,
-and other background work have stopped. Output, record markers, and release of the
-local lock do not confirm that they have stopped.
+- `context.json` and `prompt.txt`: the selected requirements and the instructions
+  supplied for that Attempt.
+- `agent.log`: raw OpenCode output.
+- `completion-result.json`: the submitted handoff, if any.
+- `outcome.json`: process status, the Loop's report decision, final checks,
+  commit, and closure status.
+
+Before rerunning after an interruption, verify that the wrapper, OpenCode,
+delegated agents, and any other background work have stopped. A report, record
+marker, or released lock does not prove that the processes stopped or that
+OpenCode exited successfully.
 
 ### Blocked or conflicting report
 
-An intentional blocked report is distinct from a missing or invalid handoff. Its
-reason is in the submitted `completion-result.json` and summarized in
-`outcome.json`; inspect these with the process status and live issue state. Missing
-and invalid reports, including their available diagnostics, are summarized in
-`outcome.json`. A blocked report stops the run without retrying, unassigning,
-rolling back, or closing the ticket. If OpenCode also exits unsuccessfully, both
-the process failure and blocked reason are retained. Conflicting sequential
-reports preserve the competing claims in `completion-result.json` and prevent
-automatic completion. The submitted report is the single persisted handoff
-evidence; `outcome.json` records the runner's decision and checks, not a second
-report authority.
+A blocked report stops the run without closing the ticket. Look for its reason
+in `completion-result.json` and `outcome.json`. If OpenCode also failed, review
+the process status alongside the reason. Conflicting reports retain the
+competing claims in `completion-result.json`. For a missing or invalid report,
+check `outcome.json` for diagnostics.
 
-Agents are cooperative but fallible: finish and join delegated work, wait for
-the reporting command to finish, and do not submit detached or late reports.
-Completion reports are Agent attestations, not independent correctness checks
-or human approval. For already-committed work, inspect the records and use the
-separate [Manual finalization](#manually-finalize-approved-committed-work) flow
-if appropriate.
+### Uncertain assignment, comment, or closure
 
-### Uncertain assignment or closure
-
-If an assignment command failed, it may still have taken effect. If a close
-command or the follow-up confirmation read failed, the issue may already be
-closed. Check GitHub before retrying:
+An assignment, completion comment, or closure may have taken effect even
+when the Loop could not confirm the write. Check GitHub before retrying:
 
 ```bash
 TICKET=456
@@ -190,10 +151,10 @@ still assigned to you, remove your assignment deliberately before retrying:
 gh issue edit "$TICKET" --remove-assignee @me
 ```
 
-For an uncertain closure, inspect the `closure` and `checks` sections of
-`outcome.json` along with the live issue. A missing closure confirmation does not
-prove that closure failed. If the issue is closed, do not close it again; if it is
-still open, review the commit and records before retrying or
+For an uncertain comment or closure, inspect the `closure` and `checks` sections
+of `outcome.json` along with the live issue. A missing closure confirmation does
+not prove that closure failed. If the issue is closed, do not close it again; if
+it is still open, review the commit and records before retrying or
 [manually finalizing approved work](#manually-finalize-approved-committed-work).
 
 ### Stale lock or active-run marker
@@ -235,10 +196,10 @@ than guessing.
 
 ### Manually finalize approved, committed work
 
-If work was committed before approval or the run stopped after committing but
-before closure, inspect the live issue, checkout, commit, records, and any
-surviving agent work. Complete required review and validation and obtain human
-approval before closing an issue yourself:
+If work needs human review or the run stopped after committing but before
+closure, inspect the live issue, checkout, commit, records, and any surviving
+agent work. Complete required review and validation and obtain human approval
+before closing an issue yourself:
 
 ```bash
 TICKET=456
