@@ -5,15 +5,15 @@ read `docs/design-boundaries.md`.
 
 ### Issue tracker
 
-Issues and specs live as GitHub issues; use the `gh` CLI. See `docs/agents/issue-tracker.md`.
+Before using the issue tracker, read [`docs/agents/issue-tracker.md`](docs/agents/issue-tracker.md).
 
 ### Triage labels
 
-Use the default labels: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, and `wontfix`. See `docs/agents/triage-labels.md`.
+When triaging or labeling issues, use the [repo's triage labels](docs/agents/triage-labels.md).
 
-### Domain docs
+### Documentation
 
-Use the single-context layout: root `GLOSSARY.md` and `docs/adr/`. See `docs/agents/domain.md`.
+Keep repository documentation self-contained. Do not reference individual issues in it.
 
 ### Git conventions
 

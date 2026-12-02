@@ -2,47 +2,48 @@
 
 ## Prerequisites and checks
 
-Install [mise](https://mise.jdx.dev/getting-started.html) and Git. The project
-configuration selects the latest stable CPython and the project's uv release; uv
-handles the locked development environment and dependencies.
+Install [mise](https://mise.jdx.dev/getting-started.html) and Git. From the
+Implement Loop checkout, install the configured tools and run the same checks
+used by CI:
 
 ```bash
 mise install
-mise run setup
 mise run check
-mise run test
-mise run source-install
 ```
 
-`setup` synchronizes the committed lockfile. `check` runs Ruff, mypy, and pytest;
-`test` runs pytest, and `source-install` installs this checkout as an editable
-source command. The test suite uses pytest functions, assertions, and one shared
-fixture for a real temporary Git checkout with fake GitHub/OpenCode commands.
-Tests make no live model calls or GitHub writes. Locked uv commands do not
-rewrite `uv.lock` and fail if it needs reconciliation.
+Use `mise tasks` to list the available tasks or `mise run test` to run only
+pytest. Checks and tests use the locked uv environment. The primary tests
+exercise the CLI in a temporary Git checkout with fake GitHub and OpenCode
+commands; they make no live model calls or GitHub writes.
 
-The floating Python request selects the latest stable release when mise resolves
-or upgrades tools; the supported minor series is declared in `pyproject.toml`,
-Ruff, and mypy. When adopting a new stable series, update those settings, run
-`mise upgrade python`, and regenerate the lockfile with `mise exec -- uv lock`.
-The floating request does not replace the interpreter in an existing uv
-environment: remove the local `.venv`, then run `mise run setup` to create an
-environment with the newly selected interpreter.
+## Updating Python
+
+Mise selects the latest stable CPython, but an existing uv environment keeps
+its interpreter. When adopting a new minor series, update the Python, Ruff,
+and mypy settings in `pyproject.toml`, run `mise upgrade python`, and regenerate
+the lockfile with `mise exec -- uv lock`. Remove the local `.venv` and run
+`mise run setup` to recreate it with the newly selected interpreter.
 
 ## Source installation smoke check
 
-`mise run source-install` performs the editable source install. Then verify it
-with `implement-loop --help` from a target checkout.
+Run `mise run source-install` from the Implement Loop checkout to install it
+as an editable command. Changes in that checkout take effect without
+reinstalling. From a separate target checkout, run `implement-loop --help` to
+verify that the command is on your `PATH`. See the
+[README](../README.md#install-and-run) for user installation and runtime
+requirements.
 
-The installation smoke test installs the source command and invokes `--help`
-from a separate target checkout whose path contains spaces. The primary CLI
-suite covers the full fake workflow. Python and installed source code are
-required at runtime; this is not a standalone executable. See the
-[README](../README.md#install-and-run) for installation and runtime prerequisites.
+## Native OpenCode diagnostic
+
+When evaluating an OpenCode upgrade or debugging transcript rendering, run
+`mise run opencode-run-native` with an authenticated OpenCode CLI and an
+available model. The task makes a live model call with the Loop's configured
+model and variant and bypasses the Loop's transcript renderer. It asks for
+one successful shell call, one deliberately failing call, and a Markdown
+reply so you can inspect OpenCode's native output.
 
 ## CI
 
-Pull requests and manual runs invoke `mise run check` on Linux and macOS using
-the same tool and task configuration as local development. There are no Python
-version matrices or executable build, preview-artifact, or rolling release jobs.
-Actual hosted workflow verification is reserved for the maintainer.
+The [quality workflow](../.github/workflows/quality.yml) runs `mise run check`
+on Linux and macOS for pull requests targeting `main` and on manual dispatch.
+The maintainer is responsible for verifying hosted workflow runs.
