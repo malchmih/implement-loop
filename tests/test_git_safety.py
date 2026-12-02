@@ -153,20 +153,7 @@ def test_matching_github_repository_override_is_allowed(loop_fixture: LoopFixtur
     assert "repo_view_saw_override" not in state
 
 
-def test_new_commit_is_required(loop_fixture: LoopFixture) -> None:
-    loop_fixture.state["make_commit"] = False
-    loop_fixture.save_state()
-
-    result, _ = loop_fixture.run_loop("--max-iterations", "1")
-
-    state = loop_fixture.load_state()
-    assert result.returncode != 0
-    assert b"No new commit was made" in result.stderr
-    assert state["tickets"]["2"]["state"] == "open"
-    assert [event[0] for event in state["events"]] == ["assign"]
-
-
-def test_existing_commit_does_not_satisfy_new_commit_requirement(
+def test_unchanged_head_closes_verified_already_committed_work(
     loop_fixture: LoopFixture,
 ) -> None:
     implementation = loop_fixture.repo / "implementation-2.txt"
@@ -182,21 +169,25 @@ def test_existing_commit_does_not_satisfy_new_commit_requirement(
     loop_fixture.state["make_commit"] = False
     loop_fixture.save_state()
 
-    result, _ = loop_fixture.run_loop("--max-iterations", "2")
+    result, _ = loop_fixture.run_loop("--max-iterations", "1")
 
     state = loop_fixture.load_state()
-    assert result.returncode != 0
-    assert b"No new commit was made" in result.stderr
+    assert result.returncode == 0, result.stderr.decode()
     assert [call["ticket"] for call in state["opencode_calls"]] == [2]
-    assert state["tickets"]["2"]["state"] == "open"
+    assert state["tickets"]["2"]["state"] == "closed"
     assert state["tickets"]["2"]["assignees"] == [{"login": "tester"}]
     assert state["tickets"]["3"]["state"] == "open"
     assert state["tickets"]["3"]["assignees"] == []
-    assert [event[:2] for event in state["events"]] == [["assign", 2]]
+    assert [event[0] for event in state["events"]] == ["assign", "comment", "close"]
     assert result.stdout.count(b"Agent output") == 1
     assert loop_fixture.git("rev-parse", "HEAD") == existing_head
     assert loop_fixture.git("status", "--porcelain") == ""
     assert implementation.read_text() == "implementation committed before the run\n"
+    assert state["events"][1][2].find("The Attempt created no new commit") >= 0
+    attempt = next(loop_fixture.home.glob(".local/state/implement-loop/run-*/attempt-1-ticket-2"))
+    outcome = json.loads((attempt / "outcome.json").read_text())
+    assert outcome["commit"] == {"before": existing_head, "after": existing_head}
+    assert outcome["checks"]["head_unchanged_or_descendant"]
 
 
 def test_dirty_checkout_after_execution_is_rejected(loop_fixture: LoopFixture) -> None:
@@ -257,7 +248,7 @@ def test_opencode_requires_clean_checkout_and_exclusive_ownership(
         assert b"checkout is not clean" in result.stderr
         assert (loop_fixture.repo / "unfinished.txt").is_file()
     else:
-        assert b"no longer open, unblocked" in result.stderr
+        assert b"no longer open and exclusively assigned" in result.stderr
         assert state["tickets"]["2"]["assignees"] == [
             {"login": "tester"},
             {"login": "other"},
@@ -293,7 +284,12 @@ def test_non_descendant_history_is_rejected(loop_fixture: LoopFixture) -> None:
     assert state["tickets"]["2"]["state"] == "closed"
     assert state["tickets"]["3"]["state"] == "open"
     assert state["tickets"]["3"]["assignees"] == [{"login": "tester"}]
-    assert [event[0] for event in state["events"]] == ["assign", "close", "assign"]
+    assert [event[0] for event in state["events"]] == [
+        "assign",
+        "comment",
+        "close",
+        "assign",
+    ]
     assert loop_fixture.git("branch", "--show-current") == "main"
     assert loop_fixture.git("rev-parse", "HEAD") != initial_head
     assert loop_fixture.git("show", "-s", "--format=%s", "HEAD") == "Rewrite fixture history"

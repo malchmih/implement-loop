@@ -1,6 +1,8 @@
 # Design boundaries
 
-This document records the approved target for the simplification in #75. It is a
+This document records the approved design boundaries for the simplification
+originating in #75 and refined by #98. The lifecycle selection and completion
+rules are specified by #98; the constraints below continue to apply. This is a
 design constraint, not a release-status claim: a behavior described here may
 not be implemented yet. Check the current source and usage documentation before
 describing a target behavior as available.

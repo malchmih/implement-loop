@@ -128,11 +128,11 @@ def assert_checkout(checkout: Checkout) -> None:
         )
 
 
-def require_new_descendant(checkout: Checkout, before: str, after: str) -> None:
-    """Require a new commit without accepting rewritten or unrelated history."""
+def require_unchanged_or_descendant(checkout: Checkout, before: str, after: str) -> None:
+    """Accept an unchanged HEAD or descendant without accepting rewritten history."""
 
     if before == after:
-        raise LoopError("No new commit was made; the ticket stays open.")
+        return
     result = _git(
         checkout.root,
         "merge-base",

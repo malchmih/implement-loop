@@ -21,7 +21,12 @@ def test_missing_native_blocker_metadata_fails_closed(loop_fixture: LoopFixture)
 
 @pytest.mark.parametrize(
     "malformed_case",
-    ("missing_parent_repository", "non_integer_blocker_count", "boolean_child_number"),
+    (
+        "missing_parent_repository",
+        "non_integer_blocker_count",
+        "boolean_child_number",
+        "missing_ticket_labels",
+    ),
 )
 def test_malformed_issue_metadata_fails_closed_before_claim(
     loop_fixture: LoopFixture,
@@ -31,6 +36,8 @@ def test_malformed_issue_metadata_fails_closed_before_claim(
         loop_fixture.state["spec"].pop("repository_url")
     elif malformed_case == "non_integer_blocker_count":
         loop_fixture.state["tickets"]["2"]["issue_dependencies_summary"]["blocked_by"] = True
+    elif malformed_case == "missing_ticket_labels":
+        loop_fixture.state["tickets"]["2"].pop("labels")
     else:
         loop_fixture.state["children"][0]["number"] = True
     loop_fixture.save_state()
@@ -179,14 +186,11 @@ def test_failed_preclosure_read_preserves_work_and_stops_the_queue(
     assert "implementation-2.txt" in loop_fixture.git("show", "--pretty=", "--name-only")
 
 
-def test_failed_closure_confirmation_does_not_start_another_ticket(
+def test_unconfirmed_closure_response_does_not_fetch_again_or_start_another_ticket(
     loop_fixture: LoopFixture,
 ) -> None:
     loop_fixture.add_ticket(3)
-    loop_fixture.state["fail_confirmation_after_close"] = True
-    loop_fixture.state["issue_read_failure_detail"] = (
-        "simulated required issue read failure\nadditional issue-read stderr detail"
-    )
+    loop_fixture.state["close_response_unconfirmed"] = True
     loop_fixture.save_state()
 
     result, runs = loop_fixture.run_loop("--max-iterations", "2")
@@ -194,21 +198,20 @@ def test_failed_closure_confirmation_does_not_start_another_ticket(
     state = loop_fixture.load_state()
     attempt = runs[0] / "attempt-1-ticket-2"
     assert result.returncode != 0
-    assert (
-        b"simulated required issue read failure\nadditional issue-read stderr detail"
-        in result.stderr
-    )
-    assert (
-        b"Ticket #2 may already be closed. "
-        b"Inspect ticket #2's live GitHub state before rerunning." in result.stderr
-    )
-    assert b"The closure comment or closure" not in result.stderr
+    assert b"GitHub did not confirm ticket #2 was closed" in result.stderr
+    assert b"closure of ticket #2 may have taken effect" in result.stderr
     assert [call["ticket"] for call in state["opencode_calls"]] == [2]
     assert state["tickets"]["2"]["state"] == "closed"
     assert state["tickets"]["2"]["assignees"] == [{"login": "tester"}]
     assert state["tickets"]["3"]["state"] == "open"
     assert state["tickets"]["3"]["assignees"] == []
-    assert [event[0] for event in state["events"]] == ["assign", "close"]
+    assert [event[0] for event in state["events"]] == ["assign", "comment", "close"]
+    ticket_endpoint = "repos/test/repo/issues/2"
+    close_index = state["timeline"].index(["github", "PATCH", ticket_endpoint])
+    assert not any(
+        entry == ["github", "GET", ticket_endpoint]
+        for entry in state["timeline"][close_index + 1 :]
+    )
     outcome = json.loads((attempt / "outcome.json").read_text())
     assert outcome["closure"]["status"] == "uncertain"
     assert "Implemented locally by implement-loop" in outcome["closure"]["comment"]
@@ -247,23 +250,48 @@ def test_pull_requests_cannot_be_used_as_parent_specs_or_children(
     assert state["opencode_calls"] == []
 
 
-def test_claim_is_rechecked_for_exclusive_ownership_and_blockers(
+@pytest.mark.parametrize(
+    "response_mode",
+    ("extra_assignee", "missing_assignees", "wrong_assignee"),
+)
+def test_unconfirmed_claim_response_stops_before_harness(
     loop_fixture: LoopFixture,
+    response_mode: str,
 ) -> None:
-    loop_fixture.state["claim_conflict"] = True
+    if response_mode == "extra_assignee":
+        loop_fixture.state["claim_conflict"] = True
+    else:
+        loop_fixture.state["claim_response"] = response_mode
     loop_fixture.save_state()
 
     result, _ = loop_fixture.run_loop()
 
     state = loop_fixture.load_state()
     assert result.returncode != 0
-    assert b"no longer open, unblocked, and exclusively assigned" in result.stderr
-    assert state["tickets"]["2"]["assignees"] == [
-        {"login": "tester"},
-        {"login": "other"},
-    ]
+    assert b"did not confirm" in result.stderr
+    assert b"Assignment of ticket #2 may have taken effect" in result.stderr
     assert state["opencode_calls"] == []
     assert [event[0] for event in state["events"]] == ["assign"]
+    ticket_reads_after_claim = [
+        call
+        for call in state["api_calls"][
+            next(
+                index
+                for index, call in enumerate(state["api_calls"])
+                if call["endpoint"] == "repos/test/repo/issues/2/assignees"
+            )
+            + 1 :
+        ]
+        if call["method"] == "GET"
+    ]
+    assert ticket_reads_after_claim == []
+    if response_mode == "extra_assignee":
+        assert state["tickets"]["2"]["assignees"] == [
+            {"login": "tester"},
+            {"login": "other"},
+        ]
+    else:
+        assert state["tickets"]["2"]["assignees"] == [{"login": "tester"}]
 
 
 @pytest.mark.parametrize("failure_mode", ("before_write", "after_write"))
@@ -312,7 +340,7 @@ def test_failed_claim_writes_stop_without_rolling_back_partial_assignment(
     assert (attempt / "attempt.json").is_file()
 
 
-def test_blocker_appearing_after_claim_prevents_harness_invocation(
+def test_blocker_added_during_claim_does_not_repeat_selection_checks(
     loop_fixture: LoopFixture,
 ) -> None:
     loop_fixture.state["claim_blocker"] = True
@@ -321,47 +349,64 @@ def test_blocker_appearing_after_claim_prevents_harness_invocation(
     result, _ = loop_fixture.run_loop()
 
     state = loop_fixture.load_state()
-    assert result.returncode != 0
-    assert b"no longer open, unblocked" in result.stderr
+    assert result.returncode == 0, result.stderr.decode()
     assert state["tickets"]["2"]["issue_dependencies_summary"]["blocked_by"] == 1
     assert state["tickets"]["2"]["assignees"] == [{"login": "tester"}]
-    assert state["opencode_calls"] == []
+    assert [call["ticket"] for call in state["opencode_calls"]] == [2]
+    assert state["tickets"]["2"]["state"] == "closed"
+    assignment_index = state["timeline"].index(
+        ["github", "POST", "repos/test/repo/issues/2/assignees"]
+    )
+    assert state["timeline"][assignment_index + 1] == ["opencode", 2]
 
 
-def test_claim_is_rechecked_for_direct_child_membership(loop_fixture: LoopFixture) -> None:
+def test_child_removed_during_claim_does_not_prevent_attempt_or_closure(
+    loop_fixture: LoopFixture,
+) -> None:
     loop_fixture.state["claim_remove_child"] = True
     loop_fixture.save_state()
 
     result, _ = loop_fixture.run_loop()
 
     state = loop_fixture.load_state()
-    assert result.returncode != 0
-    assert b"no longer an open direct child" in result.stderr
+    assert result.returncode == 0, result.stderr.decode()
     assert state["tickets"]["2"]["assignees"] == [{"login": "tester"}]
-    assert state["opencode_calls"] == []
+    assert state["tickets"]["2"]["state"] == "closed"
+    assert [call["ticket"] for call in state["opencode_calls"]] == [2]
+    assert [event[0] for event in state["events"]] == ["assign", "comment", "close"]
 
 
-@pytest.mark.parametrize(
-    ("changed_issue", "claim_option"),
-    (("ticket", "claim_close"), ("parent", "claim_close_parent")),
-)
-def test_claim_recheck_refuses_a_closed_ticket_or_parent(
+def test_ticket_closed_during_claim_is_rejected_by_final_live_check(
     loop_fixture: LoopFixture,
-    changed_issue: str,
-    claim_option: str,
 ) -> None:
-    loop_fixture.state[claim_option] = True
+    loop_fixture.state["claim_close"] = True
     loop_fixture.save_state()
 
     result, _ = loop_fixture.run_loop()
 
     state = loop_fixture.load_state()
     assert result.returncode != 0
-    assert state["opencode_calls"] == []
+    assert b"no longer open and exclusively assigned" in result.stderr
+    assert [call["ticket"] for call in state["opencode_calls"]] == [2]
     assert state["tickets"]["2"]["assignees"] == [{"login": "tester"}]
     assert [event[0] for event in state["events"]] == ["assign"]
-    assert state["tickets"]["2"]["state"] == ("closed" if changed_issue == "ticket" else "open")
-    assert state["spec"]["state"] == ("closed" if changed_issue == "parent" else "open")
+    assert state["tickets"]["2"]["state"] == "closed"
+
+
+def test_parent_closed_during_claim_does_not_veto_attempt_or_closure(
+    loop_fixture: LoopFixture,
+) -> None:
+    loop_fixture.state["claim_close_parent"] = True
+    loop_fixture.save_state()
+
+    result, _ = loop_fixture.run_loop()
+
+    state = loop_fixture.load_state()
+    assert result.returncode == 0, result.stderr.decode()
+    assert state["spec"]["state"] == "closed"
+    assert state["tickets"]["2"]["state"] == "closed"
+    assert [call["ticket"] for call in state["opencode_calls"]] == [2]
+    assert [event[0] for event in state["events"]] == ["assign", "comment", "close"]
 
 
 def test_ownership_change_after_harness_is_rejected(loop_fixture: LoopFixture) -> None:
@@ -373,7 +418,7 @@ def test_ownership_change_after_harness_is_rejected(loop_fixture: LoopFixture) -
 
     state = loop_fixture.load_state()
     assert result.returncode != 0
-    assert b"no longer open, unblocked, and exclusively assigned" in result.stderr
+    assert b"no longer open and exclusively assigned" in result.stderr
     assert state["tickets"]["2"]["state"] == "open"
     assert state["tickets"]["2"]["assignees"] == [
         {"login": "tester"},
@@ -387,16 +432,12 @@ def test_ownership_change_after_harness_is_rejected(loop_fixture: LoopFixture) -
 
 
 @pytest.mark.parametrize(
-    ("action", "diagnostic"),
-    (
-        ("add_blocker", b"no longer open, unblocked"),
-        ("remove_child", b"no longer an open direct child"),
-    ),
+    "action",
+    ("add_blocker", "remove_child", "remove_ready_label"),
 )
-def test_ticket_blocker_and_membership_are_rechecked_after_harness(
+def test_selection_only_rules_changed_during_attempt_do_not_veto_closure(
     loop_fixture: LoopFixture,
     action: str,
-    diagnostic: bytes,
 ) -> None:
     loop_fixture.state["agent_action"] = action
     loop_fixture.save_state()
@@ -404,24 +445,31 @@ def test_ticket_blocker_and_membership_are_rechecked_after_harness(
     result, _ = loop_fixture.run_loop("--max-iterations", "1")
 
     state = loop_fixture.load_state()
-    assert result.returncode != 0
-    assert diagnostic in result.stderr
-    assert state["tickets"]["2"]["state"] == "open"
+    assert result.returncode == 0, result.stderr.decode()
+    assert state["tickets"]["2"]["state"] == "closed"
     assert state["tickets"]["2"]["assignees"] == [{"login": "tester"}]
-    assert [event[0] for event in state["events"]] == ["assign"]
+    assert [event[0] for event in state["events"]] == ["assign", "comment", "close"]
+    if action == "add_blocker":
+        assert state["tickets"]["2"]["issue_dependencies_summary"]["blocked_by"] == 1
+    elif action == "remove_child":
+        assert state["children"] == []
+    else:
+        assert state["tickets"]["2"]["labels"] == []
 
 
-def test_parent_must_remain_open_after_harness(loop_fixture: LoopFixture) -> None:
+def test_parent_closed_during_attempt_does_not_veto_ticket_closure(
+    loop_fixture: LoopFixture,
+) -> None:
     loop_fixture.state["agent_action"] = "close_parent"
     loop_fixture.save_state()
 
     result, _ = loop_fixture.run_loop("--max-iterations", "1")
 
     state = loop_fixture.load_state()
-    assert result.returncode != 0
+    assert result.returncode == 0, result.stderr.decode()
     assert state["spec"]["state"] == "closed"
-    assert state["tickets"]["2"]["state"] == "open"
-    assert [event[0] for event in state["events"]] == ["assign"]
+    assert state["tickets"]["2"]["state"] == "closed"
+    assert [event[0] for event in state["events"]] == ["assign", "comment", "close"]
 
 
 def test_ticket_closed_during_execution_is_not_closed_again_or_followed(
@@ -458,8 +506,8 @@ def test_github_close_failure_preserves_assignment_and_local_commit(
     assert b"GitHub CLI failed during closing ticket" in result.stderr
     assert b"simulated GitHub closure failure" in result.stderr
     assert (
-        b"The closure comment or closure of ticket #2 may have taken effect. "
-        b"Inspect ticket #2's live GitHub state before rerunning." in result.stderr
+        b"The completion comment was posted, but closure of ticket #2 may have taken effect. "
+        b"Inspect the live GitHub state before rerunning." in result.stderr
     )
     assert [call["ticket"] for call in state["opencode_calls"]] == [2]
     assert state["tickets"]["2"]["state"] == "open"
@@ -467,17 +515,35 @@ def test_github_close_failure_preserves_assignment_and_local_commit(
     assert state["tickets"]["3"]["state"] == "open"
     assert state["tickets"]["3"]["assignees"] == []
     assert "implementation-2.txt" in loop_fixture.git("show", "--pretty=", "--name-only")
-    assert [event[0] for event in state["events"]] == ["assign"]
+    assert [event[0] for event in state["events"]] == ["assign", "comment"]
+    assert state["comments"]["2"][-1]["body"] == state["events"][-1][2]
 
 
 @pytest.mark.parametrize(
-    ("failure_setting", "expected_final_event"),
-    (("close_comment_failure_after_write", "comment"), ("close_failure_after_write", "close")),
+    ("failure_setting", "expected_final_event", "diagnostic"),
+    (
+        (
+            "close_comment_failure",
+            "none",
+            b"The completion comment for ticket #2 may have taken effect.",
+        ),
+        (
+            "close_comment_failure_after_write",
+            "comment",
+            b"The completion comment for ticket #2 may have taken effect.",
+        ),
+        (
+            "close_failure_after_write",
+            "close",
+            b"The completion comment was posted, but closure of ticket #2 may have taken effect.",
+        ),
+    ),
 )
 def test_partial_closure_outcomes_preserve_work_and_stop_before_the_next_ticket(
     loop_fixture: LoopFixture,
     failure_setting: str,
     expected_final_event: str,
+    diagnostic: bytes,
 ) -> None:
     loop_fixture.add_ticket(3)
     loop_fixture.state[failure_setting] = True
@@ -497,23 +563,33 @@ def test_partial_closure_outcomes_preserve_work_and_stop_before_the_next_ticket(
         b"simulated GitHub closure failure detail\nadditional closure stderr detail"
         in result.stderr
     )
-    assert (
-        b"The closure comment or closure of ticket #2 may have taken effect. "
-        b"Inspect ticket #2's live GitHub state before rerunning." in result.stderr
-    )
+    assert diagnostic in result.stderr
     assert [call["ticket"] for call in state["opencode_calls"]] == [2]
     assert state["tickets"]["2"]["assignees"] == [{"login": "tester"}]
     assert state["tickets"]["3"]["state"] == "open"
     assert state["tickets"]["3"]["assignees"] == []
     assert "implementation-2.txt" in loop_fixture.git("show", "--pretty=", "--name-only")
-    assert [event[0] for event in state["events"]] == ["assign", expected_final_event]
-    if expected_final_event == "comment":
+    expected_events = ["assign"]
+    if expected_final_event in {"comment", "close"}:
+        expected_events.append("comment")
+    if expected_final_event == "close":
+        expected_events.append("close")
+    assert [event[0] for event in state["events"]] == expected_events
+    if expected_final_event == "none":
+        assert state["tickets"]["2"]["state"] == "open"
+        assert state["comments"]["2"][-1]["body"] != closure_comment
+    elif expected_final_event == "comment":
         assert state["tickets"]["2"]["state"] == "open"
         assert state["comments"]["2"][-1]["body"] == closure_comment
     else:
         assert state["tickets"]["2"]["state"] == "closed"
     assert outcome["checks"]["report_evidence_valid"]
-    assert outcome["closure"]["status"] == "uncertain"
+    if expected_final_event in {"none", "comment"}:
+        assert outcome["closure"]["status"] == "not_attempted"
+        assert outcome["closure"]["comment_status"] == "uncertain"
+    else:
+        assert outcome["closure"]["status"] == "uncertain"
+        assert outcome["closure"]["comment_status"] == "confirmed"
 
 
 def test_oversized_context_fails_before_claim_without_truncation(loop_fixture: LoopFixture) -> None:

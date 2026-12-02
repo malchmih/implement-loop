@@ -124,7 +124,7 @@ def _successful_attempt_report(result: subprocess.CompletedProcess[str]) -> dict
     report = json.loads(result.stdout)
     assert report["repository_matches"]
     assert report["ticket_state"] == "closed"
-    assert report["events"] == ["assign", "close"]
+    assert report["events"] == ["assign", "comment", "close"]
     assert report["opencode_calls"] == 1
     assert report["run_count"] == 1
     assert report["initial_head"] != report["final_head"]

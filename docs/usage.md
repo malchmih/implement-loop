@@ -41,13 +41,16 @@ variant; the limit is set with `--max-iterations`. See
 [configuration](configuration.md) for supported settings and intentional
 compatibility breaks.
 
-The loop considers direct child issues in GitHub's returned order. It skips
-closed, blocked, or assigned tickets, including tickets assigned to you. After
-each confirmed closure it refreshes the queue; it does not poll. A Loop run can
-stop at its invocation limit or when no eligible child remains, and a successful
-stop does not mean every child is complete. An Attempt is one OpenCode
-invocation for a selected ticket. Preparing or assigning a ticket alone is not
-an Attempt, and Ticket records can exist before one starts.
+The loop considers direct child issues in GitHub's returned order under the open
+parent spec. A ticket must be open, unblocked, unassigned, and labeled
+`ready-for-agent`; tickets labeled only `ready-for-human` are not eligible. The
+label and other selection rules are checked when selecting a ticket, not again
+after it is claimed. After each confirmed closure the loop refreshes the queue;
+it does not poll. If no ticket qualifies, it stops normally and names the
+required label in its summary. A successful stop does not mean every child is
+complete. An Attempt is one OpenCode invocation for a selected ticket.
+Preparing or assigning a ticket alone is not an Attempt, and Ticket records can
+exist before one starts.
 
 ## Permissions, commits, and closure
 
@@ -104,10 +107,17 @@ The command supplies ticket and Attempt identity; do not author a report file or
 copy identifiers. Wait for reporting to finish and treat a nonzero result as a
 failed handoff. Reporting itself does not close issues or change the checkout.
 Only after the harness exits successfully does the runner check the persisted
-Agent attestation, original branch, clean checkout, new local descendant commit,
-and the ticket's current state before closing it. The commit stays local: the
-runner does not push, open a PR, or merge. Agent attestation and wrapper checks
-are not independent proof of semantic correctness or human approval.
+Agent attestation, original branch, clean checkout, and that HEAD is unchanged
+or a descendant of the starting commit. It reads the ticket once before
+finalization to confirm that it remains open and exclusively assigned to the
+authenticated user. Selection-only facts (the parent state, child membership,
+blockers, and readiness label) are not rechecked during an Attempt. The runner
+posts the completion comment, closes the ticket, and verifies closure from the
+closure write response without a follow-up fetch. Already-committed work can
+qualify through the same attestation and checks; if HEAD is unchanged, the
+comment says that the Attempt created no new commit. The commit stays local:
+the runner does not push, open a PR, or merge. Agent attestation and wrapper
+checks are not independent proof of semantic correctness or human approval.
 
 ## Troubleshoot missing output
 
@@ -167,15 +177,18 @@ report authority.
 Agents are cooperative but fallible: finish and join delegated work, wait for
 the reporting command to finish, and do not submit detached or late reports.
 Completion reports are Agent attestations, not independent correctness checks
-or human approval. For already-committed work, inspect the records and use the
-separate [Manual finalization](#manually-finalize-approved-committed-work) flow
-if appropriate.
+or human approval. The separate [Manual finalization](#manually-finalize-approved-committed-work)
+flow remains available when a human must review or finalize work outside a
+successful Attempt.
 
-### Uncertain assignment or closure
+### Uncertain assignment, comment, or closure
 
-If an assignment command failed, it may still have taken effect. If a close
-command or the follow-up confirmation read failed, the issue may already be
-closed. Check GitHub before retrying:
+If the assignment write failed or its response did not confirm an exclusive
+assignment, it may still have taken effect; OpenCode was not launched. A
+completion comment or closure write may also have taken effect even when the
+runner could not confirm it. Successful closure is confirmed by the closure
+write response; the runner does not issue a follow-up confirmation read. Check
+GitHub before retrying:
 
 ```bash
 TICKET=456
@@ -190,10 +203,10 @@ still assigned to you, remove your assignment deliberately before retrying:
 gh issue edit "$TICKET" --remove-assignee @me
 ```
 
-For an uncertain closure, inspect the `closure` and `checks` sections of
-`outcome.json` along with the live issue. A missing closure confirmation does not
-prove that closure failed. If the issue is closed, do not close it again; if it is
-still open, review the commit and records before retrying or
+For an uncertain comment or closure, inspect the `closure` and `checks` sections
+of `outcome.json` along with the live issue. A missing closure confirmation does
+not prove that closure failed. If the issue is closed, do not close it again; if
+it is still open, review the commit and records before retrying or
 [manually finalizing approved work](#manually-finalize-approved-committed-work).
 
 ### Stale lock or active-run marker
@@ -235,10 +248,10 @@ than guessing.
 
 ### Manually finalize approved, committed work
 
-If work was committed before approval or the run stopped after committing but
-before closure, inspect the live issue, checkout, commit, records, and any
-surviving agent work. Complete required review and validation and obtain human
-approval before closing an issue yourself:
+If work needs human review or the run stopped after committing but before
+closure, inspect the live issue, checkout, commit, records, and any surviving
+agent work. Complete required review and validation and obtain human approval
+before closing an issue yourself:
 
 ```bash
 TICKET=456

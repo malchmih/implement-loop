@@ -87,7 +87,7 @@ def test_interruption_reports_run_and_ticket_records(
         assert outcome["status"] == "interrupted"
         assert outcome["process"]["exit_code"] is None
         assert outcome["report"]["status"] == "not_evaluated"
-        assert outcome["checks"] == {}
+        assert outcome["checks"] == {"claim_confirmed": True}
         assert outcome["commit"] is None
         state = loop_fixture.load_state()
         assert len(state["opencode_calls"]) == 1
@@ -161,7 +161,7 @@ def test_valid_report_closes_ticket_after_clean_descendant_commit(
     assert result.returncode == 0, result.stderr.decode()
     assert state["tickets"]["2"]["state"] == "closed"
     assert state["tickets"]["2"]["assignees"] == [{"login": "tester"}]
-    assert [event[0] for event in state["events"]] == ["assign", "close"]
+    assert [event[0] for event in state["events"]] == ["assign", "comment", "close"]
     assert set(state["api_hosts"]) == {"github.com"}
     assert len(runs) == 1
     attempt = runs[0] / "attempt-1-ticket-2"
@@ -172,13 +172,13 @@ def test_valid_report_closes_ticket_after_clean_descendant_commit(
     assert outcome["process"]["exit_code"] == 0
     assert outcome["report"]["status"] == "valid"
     assert outcome["checks"] == {
+        "claim_confirmed": True,
         "records_persisted": True,
         "report_evidence_valid": True,
         "branch_unchanged": True,
         "checkout_clean": True,
-        "new_descendant_commit": True,
-        "parent_open": True,
-        "ticket_open_unblocked_direct_child_exclusively_assigned": True,
+        "head_unchanged_or_descendant": True,
+        "ticket_open_exclusively_assigned": True,
         "ticket_closed": True,
     }
     assert outcome["commit"]["after"] == loop_fixture.git("rev-parse", "HEAD")
@@ -218,12 +218,35 @@ def test_valid_report_closes_ticket_after_clean_descendant_commit(
         "status": "",
     }
     assert call["opencode_config"] == "inherited-setting"
-    assert "branch main" in state["events"][1][2]
-    assert "The wrapper did not push or open a PR" in state["events"][1][2]
+    assert "branch main" in state["events"][2][2]
+    assert "HEAD advanced to descendant commit" in state["events"][2][2]
+    assert "The wrapper did not push or open a PR" in state["events"][2][2]
     assert outcome["commit"]["after"] == loop_fixture.git("rev-parse", "HEAD")
     assert loop_fixture.git("status", "--porcelain") == ""
     assert (attempt / "agent.log").is_file()
     assert not (runs[0] / "active.pid").exists()
+
+    ticket_endpoint = "repos/test/repo/issues/2"
+    assignment_index = state["timeline"].index(
+        ["github", "POST", "repos/test/repo/issues/2/assignees"]
+    )
+    assert state["timeline"][assignment_index + 1] == ["opencode", 2]
+    assert (
+        sum(call == {"method": "GET", "endpoint": ticket_endpoint} for call in state["api_calls"])
+        == 2
+    )  # one selection read and one final open/assignee check
+    close_index = state["timeline"].index(["github", "PATCH", ticket_endpoint])
+    assert not any(
+        entry == ["github", "GET", ticket_endpoint]
+        for entry in state["timeline"][close_index + 1 :]
+    )
+    assert [
+        (call["method"], call["endpoint"]) for call in state["api_calls"] if call["method"] != "GET"
+    ] == [
+        ("POST", "repos/test/repo/issues/2/assignees"),
+        ("POST", "repos/test/repo/issues/2/comments"),
+        ("PATCH", ticket_endpoint),
+    ]
 
 
 def test_report_usage_can_be_rediscovered_after_prompt_loss(loop_fixture: LoopFixture) -> None:
@@ -266,7 +289,7 @@ def test_report_usage_can_be_rediscovered_after_prompt_loss(loop_fixture: LoopFi
         "validation": "passed",
     }
     assert state["tickets"]["2"]["state"] == "closed"
-    assert [event[0] for event in state["events"]] == ["assign", "close"]
+    assert [event[0] for event in state["events"]] == ["assign", "comment", "close"]
 
 
 def test_identical_completion_reports_are_harmless(loop_fixture: LoopFixture) -> None:
@@ -280,7 +303,7 @@ def test_identical_completion_reports_are_harmless(loop_fixture: LoopFixture) ->
     report = json.loads((runs[0] / "attempt-1-ticket-2/completion-result.json").read_text())
     assert result.returncode == 0, result.stderr.decode()
     assert state["tickets"]["2"]["state"] == "closed"
-    assert [event[0] for event in state["events"]] == ["assign", "close"]
+    assert [event[0] for event in state["events"]] == ["assign", "comment", "close"]
     assert state["opencode_calls"][0]["report_exit_codes"] == [0, 0]
     assert report["status"] == "completed"
 
